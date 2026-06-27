@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: despachos
+  namespace: eft
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: despachos
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app: despachos
+    spec:
+      containers:
+      - env:
+        - name: SPRING_DATASOURCE_URL
+          value: jdbc:mysql://mysql-service:3306/eftdb?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC&createDatabaseIfNotExist=true
+        envFrom:
+        - secretRef:
+            name: mysql-secret
+        image: 810371258415.dkr.ecr.us-east-1.amazonaws.com/eft-despachos:eks-v1
+        imagePullPolicy: Always
+        livenessProbe:
+          initialDelaySeconds: 60
+          periodSeconds: 15
+          tcpSocket:
+            port: 8081
+        name: despachos
+        ports:
+        - containerPort: 8081
+        readinessProbe:
+          initialDelaySeconds: 35
+          periodSeconds: 10
+          tcpSocket:
+            port: 8081
+        resources:
+          limits:
+            cpu: 500m
+            memory: 512Mi
+          requests:
+            cpu: 100m
+            memory: 256Mi
+status: {}

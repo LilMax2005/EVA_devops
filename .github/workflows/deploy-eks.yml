@@ -1,0 +1,349 @@
+﻿name: CI-CD EFT ECR EKS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eft-eks-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+  EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
+  EKS_NAMESPACE: ${{ secrets.EKS_NAMESPACE }}
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  validar:
+    name: 1 - Validar proyecto
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Verificar estructura del proyecto
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f front_despacho/Dockerfile
+          test -f front_despacho/nginx.conf
+
+          test -f back-Ventas_SpringBoot/Springboot-API-REST/Dockerfile
+          test -f back-Ventas_SpringBoot/Springboot-API-REST/pom.xml
+
+          test -f back-Despachos_SpringBoot/Springboot-API-REST-DESPACHO/Dockerfile
+          test -f back-Despachos_SpringBoot/Springboot-API-REST-DESPACHO/pom.xml
+
+          test -f db/Dockerfile
+
+          if [ -f k8s/mysql-secret.yaml ]; then
+            echo "::error::mysql-secret.yaml no debe subirse al repositorio."
+            exit 1
+          fi
+
+          echo "Estructura del proyecto validada correctamente."
+
+  construir_publicar:
+    name: 2 - Construir y publicar ECR
+    needs: validar
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciales temporales de AWS Academy
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Validar identidad y variables de AWS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -n "$AWS_REGION"
+          test -n "$AWS_ACCOUNT_ID"
+          test -n "$EKS_CLUSTER_NAME"
+          test -n "$EKS_NAMESPACE"
+
+          aws sts get-caller-identity
+          aws eks describe-cluster \
+            --name "$EKS_CLUSTER_NAME" \
+            --region "$AWS_REGION" \
+            --query "cluster.{Nombre:name,Estado:status,Version:version}" \
+            --output table
+
+      - name: Iniciar sesión en Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Comprobar repositorios ECR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for REPOSITORY in \
+            eft-frontend \
+            eft-ventas \
+            eft-despachos \
+            eft-db
+          do
+            if aws ecr describe-repositories \
+              --repository-names "$REPOSITORY" \
+              --region "$AWS_REGION" \
+              >/dev/null 2>&1
+            then
+              echo "Repositorio $REPOSITORY encontrado."
+            else
+              echo "Creando repositorio $REPOSITORY..."
+
+              aws ecr create-repository \
+                --repository-name "$REPOSITORY" \
+                --image-scanning-configuration scanOnPush=true \
+                --region "$AWS_REGION" \
+                >/dev/null
+            fi
+          done
+
+      - name: Construir y publicar frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+          docker build --pull \
+            -t "${REGISTRY}/eft-frontend:${IMAGE_TAG}" \
+            -t "${REGISTRY}/eft-frontend:eks-latest" \
+            ./front_despacho
+
+          docker push "${REGISTRY}/eft-frontend:${IMAGE_TAG}"
+          docker push "${REGISTRY}/eft-frontend:eks-latest"
+
+      - name: Construir y publicar ventas
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+          docker build --pull \
+            -t "${REGISTRY}/eft-ventas:${IMAGE_TAG}" \
+            -t "${REGISTRY}/eft-ventas:eks-latest" \
+            ./back-Ventas_SpringBoot/Springboot-API-REST
+
+          docker push "${REGISTRY}/eft-ventas:${IMAGE_TAG}"
+          docker push "${REGISTRY}/eft-ventas:eks-latest"
+
+      - name: Construir y publicar despachos
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+          docker build --pull \
+            -t "${REGISTRY}/eft-despachos:${IMAGE_TAG}" \
+            -t "${REGISTRY}/eft-despachos:eks-latest" \
+            ./back-Despachos_SpringBoot/Springboot-API-REST-DESPACHO
+
+          docker push "${REGISTRY}/eft-despachos:${IMAGE_TAG}"
+          docker push "${REGISTRY}/eft-despachos:eks-latest"
+
+      - name: Construir y publicar imagen de MySQL
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+          docker build --pull \
+            -t "${REGISTRY}/eft-db:${IMAGE_TAG}" \
+            -t "${REGISTRY}/eft-db:eks-latest" \
+            ./db
+
+          docker push "${REGISTRY}/eft-db:${IMAGE_TAG}"
+          docker push "${REGISTRY}/eft-db:eks-latest"
+
+  desplegar:
+    name: 3 - Desplegar y validar EKS
+    needs: construir_publicar
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Configurar credenciales temporales de AWS Academy
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Instalar kubectl compatible con EKS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          KUBECTL_VERSION="v1.34.0"
+
+          curl -fsSLO \
+            "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+
+          curl -fsSLO \
+            "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+
+          echo "$(cat kubectl.sha256)  kubectl" |
+            sha256sum --check
+
+          sudo install \
+            -o root \
+            -g root \
+            -m 0755 \
+            kubectl \
+            /usr/local/bin/kubectl
+
+          kubectl version --client
+
+      - name: Conectarse al clúster EXA-EKS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws eks update-kubeconfig \
+            --region "$AWS_REGION" \
+            --name "$EKS_CLUSTER_NAME"
+
+          kubectl config current-context
+          kubectl get nodes
+          kubectl get namespace "$EKS_NAMESPACE"
+
+      - name: Validar permisos y Deployments
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PERMISSION="$(
+            kubectl auth can-i \
+              update deployments.apps \
+              -n "$EKS_NAMESPACE"
+          )"
+
+          if [ "$PERMISSION" != "yes" ]; then
+            echo "::error::La identidad de AWS no puede actualizar Deployments en EKS."
+            exit 1
+          fi
+
+          kubectl get deployment frontend \
+            -n "$EKS_NAMESPACE"
+
+          kubectl get deployment ventas \
+            -n "$EKS_NAMESPACE"
+
+          kubectl get deployment despachos \
+            -n "$EKS_NAMESPACE"
+
+      - name: Actualizar imágenes en EKS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+          kubectl set image \
+            deployment/frontend \
+            frontend="${REGISTRY}/eft-frontend:${IMAGE_TAG}" \
+            -n "$EKS_NAMESPACE"
+
+          kubectl set image \
+            deployment/ventas \
+            ventas="${REGISTRY}/eft-ventas:${IMAGE_TAG}" \
+            -n "$EKS_NAMESPACE"
+
+          kubectl set image \
+            deployment/despachos \
+            despachos="${REGISTRY}/eft-despachos:${IMAGE_TAG}" \
+            -n "$EKS_NAMESPACE"
+
+      - name: Esperar actualización gradual
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          kubectl rollout status \
+            deployment/frontend \
+            -n "$EKS_NAMESPACE" \
+            --timeout=10m
+
+          kubectl rollout status \
+            deployment/ventas \
+            -n "$EKS_NAMESPACE" \
+            --timeout=10m
+
+          kubectl rollout status \
+            deployment/despachos \
+            -n "$EKS_NAMESPACE" \
+            --timeout=10m
+
+      - name: Verificar estado final
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          kubectl get pods \
+            -n "$EKS_NAMESPACE" \
+            -o wide
+
+          kubectl get deployments \
+            -n "$EKS_NAMESPACE" \
+            -o wide
+
+          kubectl get services \
+            -n "$EKS_NAMESPACE" \
+            -o wide
+
+          kubectl get hpa \
+            -n "$EKS_NAMESPACE" \
+            || true
+
+          kubectl get pods \
+            -n "$EKS_NAMESPACE" \
+            -o custom-columns="POD:.metadata.name,IMAGEN:.spec.containers[*].image"
+
+      - name: Crear resumen del despliegue
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LOAD_BALANCER="$(
+            kubectl get service frontend-service \
+              -n "$EKS_NAMESPACE" \
+              -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' \
+              2>/dev/null || true
+          )"
+
+          {
+            echo "## Resultado del pipeline EFT"
+            echo ""
+            echo "- Región: ${AWS_REGION}"
+            echo "- Clúster: ${EKS_CLUSTER_NAME}"
+            echo "- Namespace: ${EKS_NAMESPACE}"
+            echo "- Etiqueta desplegada: ${IMAGE_TAG}"
+            echo "- Frontend: ${LOAD_BALANCER:-pendiente}"
+            echo ""
+            echo "La imagen de MySQL fue publicada en ECR, pero el Deployment mysql no fue reiniciado."
+          } >> "$GITHUB_STEP_SUMMARY"
