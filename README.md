@@ -1,4 +1,4 @@
-# EVA DevOps — Plataforma de Ventas y Despachos desplegada en AWS EKS
+# EVA DevOps — Plataforma de Ventas y Despacho desplegada en AWS EKS
 
 Este repositorio contiene el proyecto desarrollado para la **Evaluación EVA de DevOps**, cuyo propósito es implementar un flujo completo de construcción, publicación, despliegue, monitoreo y automatización de una aplicación contenerizada en AWS.
 
